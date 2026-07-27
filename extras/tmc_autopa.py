@@ -1,0 +1,477 @@
+# Automatic pressure advance calibration from TMC StallGuard load feedback
+#
+# Copyright (C) 2026  Justin Hayes
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
+# Measures extruder load via the TMC driver's StallGuard result register while
+# stepping the extruder between two very different volumetric flow rates. The
+# pressure advance value that produces the smallest load transient across those
+# velocity steps is the correct one.
+#
+# Works against stock Klipper: uses only the existing tmc2209/tmc2240 register
+# read path, no MCU firmware changes.
+
+import logging
+
+# StallGuard result register / field names, by driver type. SG_RESULT rises as
+# load falls, so extruder load is inversely proportional to these readings.
+SG_REGISTERS = [
+    ('SG_RESULT', 'sg_result'),     # tmc2209
+    ('SG4_RESULT', 'sg4_result'),   # tmc2240
+]
+
+DRIVER_PREFIXES = ['tmc2209', 'tmc2240']
+
+
+class TMCAutoPACalibrate:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.name = config.get_name().split()[-1]
+        self.extruder_name = config.get('extruder', 'extruder')
+        self.driver_name = config.get('driver', None)
+
+        # Flow rates in mm/s of *filament*, not toolhead travel. The ratio
+        # between them is what matters -- a large step makes the pressure
+        # transient easy to see. A ratio of roughly 10x works well.
+        self.slow_rate = config.getfloat('slow_rate', 1.0, above=0.)
+        self.fast_rate = config.getfloat('fast_rate', 10.0, above=0.)
+        # Segments are specified in time, not length, so both flow rates get
+        # the same number of samples and the run duration is predictable.
+        # Length is derived per segment as rate * segment_time.
+        self.segment_time = config.getfloat('segment_time', 0.6, above=0.)
+        self.cycles = config.getint('cycles', 3, minval=1)
+
+        # Pressure advance search space
+        self.pa_min = config.getfloat('pa_min', 0.0, minval=0.)
+        self.pa_max = config.getfloat('pa_max', 0.100, above=0.)
+        self.pa_steps = config.getint('pa_steps', 8, minval=3)
+
+        self.sample_period = config.getfloat('sample_period', 0.004, above=0.)
+        # Fraction of each segment treated as transient (measured right after
+        # the velocity step) vs. settled plateau (measured at the end).
+        self.transient_frac = config.getfloat('transient_frac', 0.35,
+                                              above=0., below=1.)
+        self.settle_frac = config.getfloat('settle_frac', 0.35,
+                                           above=0., below=1.)
+        self.temp = config.getfloat('temp', 0., minval=0.)
+
+        self.mcu_tmc = None
+        self.sg_reg = self.sg_field = None
+        self._samples = []
+        self._sample_timer = None
+        self._mcu = None
+
+        self.printer.register_event_handler("klippy:connect", self._connect)
+        gcode = self.printer.lookup_object('gcode')
+        gcode.register_command('TMC_AUTOPA_CALIBRATE',
+                               self.cmd_TMC_AUTOPA_CALIBRATE,
+                               desc=self.cmd_TMC_AUTOPA_CALIBRATE_help)
+        gcode.register_command('TMC_AUTOPA_QUERY',
+                               self.cmd_TMC_AUTOPA_QUERY,
+                               desc=self.cmd_TMC_AUTOPA_QUERY_help)
+        gcode.register_command('TMC_AUTOPA_TRACE',
+                               self.cmd_TMC_AUTOPA_TRACE,
+                               desc=self.cmd_TMC_AUTOPA_TRACE_help)
+
+    # ------------------------------------------------------------------
+    # Setup
+    # ------------------------------------------------------------------
+    def _connect(self):
+        driver = self._find_driver()
+        self.mcu_tmc = driver.mcu_tmc
+        fields = self.mcu_tmc.get_fields()
+        for reg, field in SG_REGISTERS:
+            if field in fields.all_fields.get(reg, {}):
+                self.sg_reg, self.sg_field = reg, field
+                break
+        if self.sg_reg is None:
+            raise self.printer.config_error(
+                "tmc_autopa: driver for '%s' exposes no StallGuard result "
+                "register" % (self.extruder_name,))
+        self._mcu = self.mcu_tmc.get_mcu()
+
+    def _find_driver(self):
+        if self.driver_name is not None:
+            drv = self.printer.lookup_object(self.driver_name, None)
+            if drv is None:
+                raise self.printer.config_error(
+                    "tmc_autopa: no such driver '%s'" % (self.driver_name,))
+            return drv
+        for prefix in DRIVER_PREFIXES:
+            drv = self.printer.lookup_object(
+                '%s %s' % (prefix, self.extruder_name), None)
+            if drv is not None:
+                return drv
+        raise self.printer.config_error(
+            "tmc_autopa: no StallGuard-capable TMC driver found for '%s'. "
+            "Set 'driver:' explicitly." % (self.extruder_name,))
+
+    def _check_stealthchop(self, gcmd):
+        # StallGuard4 on the 2209 is only valid in StealthChop. In SpreadCycle
+        # SG_RESULT is meaningless and the sweep would score noise.
+        fields = self.mcu_tmc.get_fields()
+        try:
+            gconf = self.mcu_tmc.get_register('GCONF')
+        except Exception:
+            return
+        if fields.get_field('en_spreadcycle', gconf):
+            gcmd.respond_info(
+                "tmc_autopa: WARNING - driver is in SpreadCycle. StallGuard4 "
+                "is only valid in StealthChop; results will be meaningless. "
+                "Set stealthchop_threshold high enough to cover the test "
+                "flow rates.")
+
+    # ------------------------------------------------------------------
+    # Sampling
+    # ------------------------------------------------------------------
+    def _sample_cb(self, eventtime):
+        try:
+            val = self.mcu_tmc.get_register(self.sg_reg)
+            sg = self.mcu_tmc.get_fields().get_field(self.sg_field, val)
+        except Exception:
+            # A dropped UART frame is normal under load; skip the sample
+            # rather than aborting the run.
+            return eventtime + self.sample_period
+        self._samples.append((self._mcu.estimated_print_time(eventtime), sg))
+        return eventtime + self.sample_period
+
+    def _start_sampling(self):
+        self._samples = []
+        reactor = self.printer.get_reactor()
+        self._sample_timer = reactor.register_timer(self._sample_cb,
+                                                    reactor.NOW)
+
+    def _stop_sampling(self):
+        if self._sample_timer is not None:
+            self.printer.get_reactor().unregister_timer(self._sample_timer)
+            self._sample_timer = None
+
+    def _window(self, t_start, t_end):
+        return [sg for (t, sg) in self._samples if t_start <= t < t_end]
+
+    # ------------------------------------------------------------------
+    # Test move
+    # ------------------------------------------------------------------
+    def _run_pattern(self, gcmd):
+        # Extrudes in mid-air. Nozzle back pressure -- the thing pressure
+        # advance models -- exists regardless of bed proximity, so there is no
+        # need to print a pattern or know anything about bed geometry.
+        toolhead = self.printer.lookup_object('toolhead')
+        gcode = self.printer.lookup_object('gcode')
+        gcode.run_script_from_command("M83")
+
+        # One flush here is harmless -- it just establishes the start time.
+        # Intermediate flushes are not: get_last_move_time() drains the
+        # lookahead queue, which would decelerate the extruder to a stop at
+        # every segment boundary and destroy the velocity step this is trying
+        # to measure. Lookahead callbacks report each segment's end print_time
+        # without perturbing the motion.
+        t_base = toolhead.get_last_move_time()
+        bounds, rates = [], []
+        for _ in range(self.cycles):
+            for rate in (self.slow_rate, self.fast_rate):
+                gcode.run_script_from_command(
+                    "G1 E%.5f F%.1f"
+                    % (rate * self.segment_time, rate * 60.))
+                toolhead.register_lookahead_callback(bounds.append)
+                rates.append(rate)
+        toolhead.wait_moves()
+
+        edges, t_prev = [], t_base
+        for rate, t_end in zip(rates, bounds):
+            edges.append((rate, t_prev, t_end))
+            t_prev = t_end
+        return edges
+
+    def _score(self, edges):
+        # For each transition into a segment, compare the load right after the
+        # velocity step against the settled load at the end of that segment.
+        # Correct PA -> the extruder arrives at the new pressure immediately
+        # and the two agree. Too little PA -> pressure lags (load undershoots).
+        # Too much -> the extruder overdrives (load overshoots).
+        devs = []
+        for (rate, t0, t1) in edges:
+            span = t1 - t0
+            if span <= 0.:
+                continue
+            trans = self._window(t0, t0 + span * self.transient_frac)
+            settle = self._window(t1 - span * self.settle_frac, t1)
+            if len(trans) < 2 or len(settle) < 2:
+                continue
+            m_trans = sum(trans) / float(len(trans))
+            m_settle = sum(settle) / float(len(settle))
+            if m_settle <= 0.:
+                continue
+            # SG_RESULT falls as load rises, so negate to express the
+            # deviation in load terms: positive == load overshoot.
+            devs.append(-(m_trans - m_settle) / m_settle)
+        if not devs:
+            return None, None, 0
+        signed = sum(devs) / float(len(devs))
+        magnitude = sum(abs(d) for d in devs) / float(len(devs))
+        return signed, magnitude, len(devs)
+
+    # ------------------------------------------------------------------
+    # Commands
+    # ------------------------------------------------------------------
+    cmd_TMC_AUTOPA_QUERY_help = "Report a single StallGuard reading"
+
+    def cmd_TMC_AUTOPA_QUERY(self, gcmd):
+        val = self.mcu_tmc.get_register(self.sg_reg)
+        sg = self.mcu_tmc.get_fields().get_field(self.sg_field, val)
+        gcmd.respond_info("tmc_autopa: %s=%d (driver %s)"
+                          % (self.sg_reg, sg, self.extruder_name))
+
+    # ------------------------------------------------------------------
+    # Trace capture / signal quality
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _mean_sd(vals):
+        n = len(vals)
+        if n < 2:
+            return (vals[0] if n else 0.), 0.
+        m = sum(vals) / float(n)
+        var = sum((x - m) ** 2 for x in vals) / float(n - 1)
+        return m, var ** 0.5
+
+    def _diagnostics(self, edges):
+        # Answers the only question that matters before trusting a sweep:
+        # is the load transient actually resolvable at the rate we achieved?
+        if len(self._samples) < 2:
+            return None
+        span = self._samples[-1][0] - self._samples[0][0]
+        per_seg, noises, amps = [], [], []
+        for (rate, t0, t1) in edges:
+            seg_span = t1 - t0
+            if seg_span <= 0.:
+                continue
+            per_seg.append(len(self._window(t0, t1)))
+            settle = self._window(t1 - seg_span * self.settle_frac, t1)
+            trans = self._window(t0, t0 + seg_span * self.transient_frac)
+            if len(settle) >= 2 and len(trans) >= 2:
+                m_s, sd_s = self._mean_sd(settle)
+                m_t, _ = self._mean_sd(trans)
+                noises.append(sd_s)
+                amps.append(abs(m_t - m_s))
+        noise = sum(noises) / float(len(noises)) if noises else 0.
+        amp = sum(amps) / float(len(amps)) if amps else 0.
+        d = {
+            'samples': len(self._samples),
+            'span': span,
+            'hz': len(self._samples) / span if span > 0. else 0.,
+            'per_seg_min': min(per_seg) if per_seg else 0,
+            'per_seg_max': max(per_seg) if per_seg else 0,
+            'noise': noise,
+            'amp': amp,
+            'snr': (amp / noise) if noise > 0. else float('inf'),
+        }
+        d['trans_samples'] = int(d['per_seg_min'] * self.transient_frac)
+        return d
+
+    def _report_diagnostics(self, gcmd, d):
+        gcmd.respond_info(
+            "tmc_autopa: %d samples over %.2fs (%.0f Hz effective)\n"
+            "  per segment: %d..%d samples, ~%d in the transient window\n"
+            "  settled noise sd %.2f, transient amplitude %.2f, SNR %.1f"
+            % (d['samples'], d['span'], d['hz'], d['per_seg_min'],
+               d['per_seg_max'], d['trans_samples'], d['noise'], d['amp'],
+               d['snr']))
+        # Heuristics, not hard limits: below these the sweep is guesswork.
+        problems = []
+        if d['trans_samples'] < 5:
+            problems.append(
+                "only ~%d samples land in the transient window (want >=5) -- "
+                "raise sample_period resolution or segment_time"
+                % (d['trans_samples'],))
+        if d['snr'] < 3.:
+            problems.append(
+                "SNR %.1f is too low to separate the transient from noise "
+                "(want >=3) -- increase the gap between slow_rate and "
+                "fast_rate, or raise cycles" % (d['snr'],))
+        if d['amp'] == 0.:
+            problems.append(
+                "no transient at all -- is the driver in SpreadCycle, or the "
+                "extruder unloaded?")
+        if problems:
+            gcmd.respond_info("tmc_autopa: SIGNAL QUALITY WARNINGS")
+            for p in problems:
+                gcmd.respond_info("  - " + p)
+        else:
+            gcmd.respond_info(
+                "tmc_autopa: signal looks usable for calibration")
+        return not problems
+
+    cmd_TMC_AUTOPA_TRACE_help = \
+        "Run one test pattern and dump raw StallGuard samples to CSV"
+
+    def cmd_TMC_AUTOPA_TRACE(self, gcmd):
+        path = gcmd.get('FILE', '/tmp/tmc_autopa_trace.csv')
+        extruder = self.printer.lookup_object(self.extruder_name)
+        if not extruder.get_heater().can_extrude:
+            raise gcmd.error("tmc_autopa: extruder too cold to trace")
+        self._check_stealthchop(gcmd)
+
+        gcode = self.printer.lookup_object('gcode')
+        toolhead = self.printer.lookup_object('toolhead')
+        stepper = extruder.extruder_stepper
+        saved_pa = stepper.get_status(0.)['pressure_advance']
+        pa = gcmd.get_float('PA', saved_pa, minval=0.)
+
+        gcode.run_script_from_command(
+            "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+            % (self.extruder_name, pa))
+        self._start_sampling()
+        try:
+            edges = self._run_pattern(gcmd)
+        finally:
+            self._stop_sampling()
+            toolhead.wait_moves()
+            gcode.run_script_from_command(
+                "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+                % (self.extruder_name, saved_pa))
+
+        if not self._samples:
+            raise gcmd.error("tmc_autopa: captured no samples")
+
+        t0_run = self._samples[0][0]
+        try:
+            with open(path, 'w') as f:
+                f.write("# tmc_autopa trace  pa=%.6f  extruder=%s  reg=%s\n"
+                        % (pa, self.extruder_name, self.sg_reg))
+                f.write("t_rel,sg,segment,rate,phase\n")
+                for (t, sg) in self._samples:
+                    seg = rate = -1
+                    phase = 'idle'
+                    for i, (r, a, b) in enumerate(edges):
+                        if a <= t < b:
+                            seg, rate = i, r
+                            span = b - a
+                            if t < a + span * self.transient_frac:
+                                phase = 'transient'
+                            elif t >= b - span * self.settle_frac:
+                                phase = 'settle'
+                            else:
+                                phase = 'mid'
+                            break
+                    f.write("%.6f,%d,%d,%.3f,%s\n"
+                            % (t - t0_run, sg, seg, rate, phase))
+        except IOError as e:
+            raise gcmd.error("tmc_autopa: cannot write '%s': %s" % (path, e))
+
+        gcmd.respond_info("tmc_autopa: wrote %d samples to %s"
+                          % (len(self._samples), path))
+        d = self._diagnostics(edges)
+        if d is not None:
+            self._report_diagnostics(gcmd, d)
+
+    cmd_TMC_AUTOPA_CALIBRATE_help = \
+        "Sweep pressure advance and pick the value with the smallest " \
+        "StallGuard load transient"
+
+    def cmd_TMC_AUTOPA_CALIBRATE(self, gcmd):
+        pa_min = gcmd.get_float('PA_MIN', self.pa_min, minval=0.)
+        pa_max = gcmd.get_float('PA_MAX', self.pa_max, above=pa_min)
+        steps = gcmd.get_int('STEPS', self.pa_steps, minval=3)
+        apply_result = gcmd.get_int('APPLY', 1) != 0
+
+        extruder = self.printer.lookup_object(self.extruder_name)
+        heater = extruder.get_heater()
+        if not heater.can_extrude:
+            raise gcmd.error("tmc_autopa: extruder too cold to calibrate")
+        self._check_stealthchop(gcmd)
+
+        gcode = self.printer.lookup_object('gcode')
+        toolhead = self.printer.lookup_object('toolhead')
+        stepper = extruder.extruder_stepper
+
+        saved_pa = stepper.get_status(0.)['pressure_advance']
+        candidates = [pa_min + (pa_max - pa_min) * i / float(steps - 1)
+                      for i in range(steps)]
+
+        gcmd.respond_info(
+            "tmc_autopa: sweeping %d values %.4f..%.4f on '%s' using %s"
+            % (steps, pa_min, pa_max, self.extruder_name, self.sg_reg))
+
+        results = []
+        try:
+            for pa in candidates:
+                gcode.run_script_from_command(
+                    "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+                    % (self.extruder_name, pa))
+                self._start_sampling()
+                try:
+                    edges = self._run_pattern(gcmd)
+                finally:
+                    self._stop_sampling()
+                signed, magnitude, n = self._score(edges)
+                if signed is None:
+                    gcmd.respond_info(
+                        "  PA %.4f : no usable samples (got %d readings)"
+                        % (pa, len(self._samples)))
+                    continue
+                results.append((pa, signed, magnitude, n))
+                gcmd.respond_info(
+                    "  PA %.4f : deviation %+.4f  |dev| %.4f  (%d edges, "
+                    "%d samples)" % (pa, signed, magnitude, n,
+                                     len(self._samples)))
+        finally:
+            toolhead.wait_moves()
+
+        if not results:
+            gcode.run_script_from_command(
+                "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+                % (self.extruder_name, saved_pa))
+            raise gcmd.error(
+                "tmc_autopa: no usable data. Check that the driver is in "
+                "StealthChop and that the extruder is loaded and hot.")
+
+        best = min(results, key=lambda r: r[2])
+        refined = self._interpolate(results)
+        chosen = refined if refined is not None else best[0]
+
+        gcmd.respond_info(
+            "tmc_autopa: best sampled PA %.4f (|dev| %.4f)"
+            % (best[0], best[2]))
+        if refined is not None:
+            gcmd.respond_info(
+                "tmc_autopa: interpolated zero-crossing PA %.4f" % (refined,))
+
+        if apply_result:
+            gcode.run_script_from_command(
+                "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+                % (self.extruder_name, chosen))
+            gcmd.respond_info(
+                "tmc_autopa: applied pressure_advance = %.4f\n"
+                "The SAVE_CONFIG command will not store this -- add it to "
+                "your [extruder] section manually." % (chosen,))
+        else:
+            gcode.run_script_from_command(
+                "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
+                % (self.extruder_name, saved_pa))
+            gcmd.respond_info("tmc_autopa: restored previous PA %.4f"
+                              % (saved_pa,))
+
+    def _interpolate(self, results):
+        # The signed deviation crosses zero at the correct PA: negative below
+        # (pressure lags), positive above (extruder overdrives). Linear
+        # interpolation across that crossing beats picking the nearest sample.
+        ordered = sorted(results, key=lambda r: r[0])
+        for (pa_a, dev_a, _, _), (pa_b, dev_b, _, _) in zip(ordered,
+                                                            ordered[1:]):
+            if dev_a == 0.:
+                return pa_a
+            if (dev_a < 0.) != (dev_b < 0.):
+                span = dev_b - dev_a
+                if abs(span) < 1e-9:
+                    return pa_a
+                return pa_a + (pa_b - pa_a) * (-dev_a / span)
+        return None
+
+
+def load_config_prefix(config):
+    return TMCAutoPACalibrate(config)
+
+
+def load_config(config):
+    return TMCAutoPACalibrate(config)

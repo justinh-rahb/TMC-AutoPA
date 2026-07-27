@@ -1,0 +1,44 @@
+# Local working material — never published
+private/
+
+# Upstream Klipper reference checkout
+vendor/
+
+# Firmware / binary artifacts
+*.hex
+*.bin
+*.elf
+*.uf2
+
+# Captured traces
+*.csv
+!tests/**/*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.tox/
+.nox/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Editors / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
