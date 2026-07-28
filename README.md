@@ -3,10 +3,12 @@
 An attempt at automatic pressure-advance calibration for Klipper driven by **TMC
 StallGuard load feedback** instead of printed test patterns.
 
-> **Status: the current implementation does not work**, and two likely causes
-> are still untested. Hardware testing found no PA response — see
-> [Status](#-status-current-implementation-does-not-work) for data and for what
-> remains unexplored before writing the approach off.
+> **This does not work.** Both air and on-bed pattern modes were tested on real
+> hardware. On-bed produces a ~10× stronger signal, confirming that back
+> pressure matters — but the response is monotonic with no optimum, and
+> cycle-to-cycle scatter swamps it. Kept as a documented negative result, and
+> for the surrounding tooling, which is sound. See
+> [Status](#%EF%B8%8F-status-does-not-work).
 
 Runs on **stock Klipper** — host-side Python only. No MCU firmware changes, no
 forked klippy, no patches.
@@ -278,92 +280,86 @@ operation.
 | `TMC_AUTOPA_TRACE [PA=] [FILE=]` | Run one pattern, dump samples, report signal quality |
 | `TMC_AUTOPA_CALIBRATE [PA_MIN=] [PA_MAX=] [STEPS=] [APPLY=]` | Sweep and pick the best PA |
 
-## ⚠️ Status: current implementation does not work
+## ⚠️ Status: does not work
 
-Hardware testing found **no measurable PA response**. Do not expect this to
-calibrate your printer today.
+Both pattern modes were tested on real hardware (TMC2209, ~170 Hz sampling,
+StealthChop forced). **Neither produces a usable pressure advance measurement.**
+This is published as a documented negative result.
 
-That said, the honest scope of the result is narrower than "StallGuard can't
-measure pressure advance". What the data supports is:
+### Air mode — no response at all
 
-> *This implementation* — extruding **into air**, averaging over a **210 ms**
-> window, sampling at **170 Hz** — detects no PA response.
+Signed transient deviation across a 5× PA range, on an extruder whose true PA
+was independently expected to be ≈0.025:
 
-Two confounds were introduced by design choices here, and neither has been
-tested. Both are plausible enough that the approach is **not** yet disproven.
-See [Untested confounds](#untested-confounds).
-
-### What was measured
-
-TMC2209 on a real extruder, ~170 Hz sampling, StealthChop forced, 3 cycles per
-run. Signed transient deviation across a 5× range of pressure advance values
-(the extruder's true PA was independently expected to be ≈0.025):
-
-| PA | transient deviation (fast segments) |
+| PA | transient deviation |
 |---|---|
 | 0.00 | +0.0020 |
 | 0.03 | +0.0034 |
 | 0.06 | +0.0060 |
 | 0.10 | +0.0022 |
 
-Non-monotonic, all under 0.6%, indistinguishable from noise. Stretching
-`pressure_advance_smooth_time` from 0.01 to 0.200 — spreading the PA event
-across ~34 samples instead of ~2 — changed nothing (`-0.0108` at PA 0.0 vs
-`-0.0089` at PA 0.10).
+Non-monotonic, all under 0.6%, indistinguishable from noise. Varying flow rates
+didn't help — signal and noise scale together, SNR stayed ≈1 for every pair from
+`1→10` to `8→16`. Stretching `pressure_advance_smooth_time` 0.01 → 0.200 also
+changed nothing.
 
-Varying the flow rates didn't help either; signal and noise scale together:
+### Bed mode — ~10× stronger, still not usable
 
-| slow → fast | noise sd | transient amplitude | SNR |
-|---|---|---|---|
-| 1 → 10 | 5.25 | 5.18 | 1.0 |
-| 4 → 12 | 7.31 | 2.48 | 0.3 |
-| 8 → 16 | 12.24 | 10.30 | 0.8 |
-| 2 → 16 | 7.36 | 5.03 | 0.7 |
+Drawing on the plate confirmed the main hypothesis about air mode: **back
+pressure matters a great deal.** Settled `SG_RESULT` response to PA:
 
-### What *does* exist
+| PA | air mode | bed mode |
+|---|---|---|
+| 0.00 | 190.5 | 187.5 |
+| 0.03 | 188.6 | 204.1 |
+| 0.06 | 187.3 | 218.3 |
+| 0.10 | 186.6 | 228.6 |
+| **swing** | **3.9 counts** | **41 counts** |
 
-A small, monotonic, highly repeatable dependence of **average** load on PA
-(±1 count between segments):
+Ten times the response, and opposite in sign. Extruding into air really was
+suppressing the signal.
 
-| PA | mean settled SG_RESULT |
-|---|---|
-| 0.00 | 190.5 |
-| 0.03 | 188.6 |
-| 0.06 | 187.3 |
-| 0.10 | 186.6 |
+But it still can't calibrate anything, for two reasons.
 
-Real, but **monotonic** — it has no minimum, so it cannot identify a correct
-PA. It only says "more PA means slightly more average load."
+**It's monotonic.** More PA simply means more load. There's no minimum, so
+nothing marks a correct value.
+
+**Cycle-to-cycle scatter swamps the trend.** Re-run with longer fast segments
+(`slow=1 fast=4`, 23 samples in the transient window instead of 9):
+
+| PA | mean deviation | individual cycles |
+|---|---|---|
+| 0.00 | +0.031 | +0.021, +0.028, +0.045 |
+| 0.03 | +0.043 | +0.032, +0.002, +0.093 |
+| 0.06 | +0.109 | +0.155, +0.034, +0.139 |
+| 0.10 | +0.092 | +0.130, −0.027, +0.172 |
+
+Within a single run at one PA value the cycles scatter by ±0.06 — comparable to
+the entire ~0.08 spread across the full PA range.
+
+### What was not tried
+
+Two things could still be wrong with the *implementation* rather than the idea:
+
+**Sequential segments.** All cycles are drawn along one continuous line, so the
+last cycle prints after ~100 mm of nozzle drag and material buildup. They are
+not independent repeats. A known-shipping implementation gives each candidate
+its own fresh row.
+
+**Sample rate.** This resolves ~5.9 ms. A shipping implementation of the same
+idea analyses a 40–75 ms feature at roughly 0.5 ms resolution — **10× finer**.
+Sub-millisecond sampling is not reachable through Klipper's host-initiated
+register reads; it needs an MCU-side bulk poller (see issue #1).
+
+Neither was pursued. The project stops here.
 
 ### One explanation
 
-StallGuard4 is not an instantaneous load sensor. It derives a value across full
-steps with internal filtering, so it reports something close to *average*
-mechanical load — which would remove the brief, small signature PA leaves at a
-velocity transition.
-
-That is a hypothesis, not a demonstrated cause, and the confounds below are at
-least as likely.
-
-### Untested confounds
-
-**1. Extruding into air.** This implementation deliberately extrudes in
-mid-air — no bed, no geometry, works on any machine. But pressure advance is a
-*melt-zone pressure* phenomenon, and free-air extrusion develops far less back
-pressure than a nozzle held at layer height against a build plate. This may
-have removed the very physics being measured. It is the leading suspect.
-
-**2. An analysis window far wider than the feature.** A known-shipping
-implementation of this idea analyses a pulse spanning roughly **40–75 ms**.
-This implementation averaged over **210 ms** — about 4× wider — which would
-smear that feature away regardless of sampling rate.
-
-These two interact: narrowing the window to ~50 ms at 170 Hz leaves only ~8
-samples, so window width and sample rate cannot be fixed independently. An
-earlier version of this document claimed faster sampling "probably will not
-help". That claim was not supported — it rested on a `smooth_time` experiment
-that stretched the PA *input*, not the pressure-decay feature, which has its
-own time constant.
+StallGuard4 is not an instantaneous load sensor — it derives a value across full
+steps with internal filtering, reporting something close to *average* mechanical
+load. Pressure advance's signature is brief and small. The bed-mode result shows
+the signal is not entirely destroyed by that averaging, but what survives is a
+monotonic load-versus-PA relationship rather than anything with an optimum.
 
 ### What still works
 

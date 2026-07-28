@@ -85,6 +85,9 @@ class TMCAutoPACalibrate:
         self._cycles = self.cycles
         self._segtime = self.segment_time
         self._mode = self.mode
+        self._bed_x = self.bed_x
+        self._bed_y = self.bed_y
+        self._bed_z = self.bed_z
 
         self.mcu_tmc = None
         self.sg_reg = self.sg_field = None
@@ -288,7 +291,7 @@ class TMCAutoPACalibrate:
         area = getattr(extruder, 'filament_area', None)
         if not area:
             area = 3.14159265 * (1.75 * 0.5) ** 2
-        return (self.line_width * self.bed_z) / area
+        return (self.line_width * self._bed_z) / area
 
     def _check_bed_geometry(self, gcmd, e_per_mm):
         toolhead = self.printer.lookup_object('toolhead')
@@ -303,19 +306,19 @@ class TMCAutoPACalibrate:
                 "Run G28 first." % (", ".join(missing).upper(),))
 
         row_len = self._cycles * 2 * self.bed_segment_mm
-        x_end = self.bed_x + row_len
+        x_end = self._bed_x + row_len
         amin, amax = st.get('axis_minimum'), st.get('axis_maximum')
         if amin is not None and amax is not None:
-            if not (amin[0] <= self.bed_x and x_end <= amax[0]):
+            if not (amin[0] <= self._bed_x and x_end <= amax[0]):
                 raise gcmd.error(
                     "tmc_autopa: line spans X %.1f..%.1f which is outside the "
                     "machine limits %.1f..%.1f. Reduce bed_segment_mm or "
                     "cycles, or move bed_x."
-                    % (self.bed_x, x_end, amin[0], amax[0]))
-            if not (amin[1] <= self.bed_y <= amax[1]):
+                    % (self._bed_x, x_end, amin[0], amax[0]))
+            if not (amin[1] <= self._bed_y <= amax[1]):
                 raise gcmd.error("tmc_autopa: bed_y %.1f outside limits "
                                  "%.1f..%.1f"
-                                 % (self.bed_y, amin[1], amax[1]))
+                                 % (self._bed_y, amin[1], amax[1]))
 
         # Travel speed is derived from the requested filament rate, so a high
         # fast_rate on a thin line can demand an impossible head speed.
@@ -326,7 +329,7 @@ class TMCAutoPACalibrate:
                 "tmc_autopa: fast_rate %.1f mm/s of filament needs %.0f mm/s "
                 "of head travel on a %.2fx%.2f line, but max_velocity is "
                 "%.0f. Lower fast_rate, or widen line_width / bed_z."
-                % (self._fast, v_fast, self.line_width, self.bed_z, max_v))
+                % (self._fast, v_fast, self.line_width, self._bed_z, max_v))
         return row_len, v_fast
 
     def _run_pattern_bed(self, gcmd):
@@ -341,7 +344,7 @@ class TMCAutoPACalibrate:
         gcmd.respond_info(
             "tmc_autopa: bed mode -- line %.1fmm at X%.1f Y%.1f Z%.2f, "
             "%.3f mm E/mm, travel %.0f..%.0f mm/s"
-            % (row_len, self.bed_x, self.bed_y, self.bed_z, e_per_mm,
+            % (row_len, self._bed_x, self._bed_y, self._bed_z, e_per_mm,
                self._slow / e_per_mm, v_fast))
 
         gcode.run_script_from_command(
@@ -351,8 +354,8 @@ class TMCAutoPACalibrate:
             "G1 Z%.3f F600\n"
             "M83"
             % (self.travel_z, self.travel_speed * 60.,
-               self.bed_x, self.bed_y, self.travel_speed * 60.,
-               self.bed_z))
+               self._bed_x, self._bed_y, self.travel_speed * 60.,
+               self._bed_z))
         if self.prime_mm > 0.:
             # Prime so the first measured segment isn't fighting a void.
             gcode.run_script_from_command("G1 E%.4f F300" % (self.prime_mm,))
@@ -360,7 +363,7 @@ class TMCAutoPACalibrate:
 
         t_base = toolhead.get_last_move_time()
         bounds, rates = [], []
-        x = self.bed_x
+        x = self._bed_x
         for _ in range(self._cycles):
             for rate in (self._slow, self._fast):
                 x += self.bed_segment_mm
@@ -549,6 +552,12 @@ class TMCAutoPACalibrate:
         self._mode = gcmd.get('MODE', self.mode).strip().lower()
         if self._mode not in ('air', 'bed'):
             raise gcmd.error("tmc_autopa: MODE must be 'air' or 'bed'")
+        # Position overrides matter for sweeps: without them every run would
+        # draw over the previous line, putting the nozzle down onto existing
+        # plastic instead of the plate.
+        self._bed_x = gcmd.get_float('BED_X', self.bed_x)
+        self._bed_y = gcmd.get_float('BED_Y', self.bed_y)
+        self._bed_z = gcmd.get_float('BED_Z', self.bed_z, above=0.)
         extruder = self.printer.lookup_object(self.extruder_name)
         if not extruder.get_heater().can_extrude:
             raise gcmd.error("tmc_autopa: extruder too cold to trace")
@@ -626,6 +635,12 @@ class TMCAutoPACalibrate:
         self._mode = gcmd.get('MODE', self.mode).strip().lower()
         if self._mode not in ('air', 'bed'):
             raise gcmd.error("tmc_autopa: MODE must be 'air' or 'bed'")
+        # Position overrides matter for sweeps: without them every run would
+        # draw over the previous line, putting the nozzle down onto existing
+        # plastic instead of the plate.
+        self._bed_x = gcmd.get_float('BED_X', self.bed_x)
+        self._bed_y = gcmd.get_float('BED_Y', self.bed_y)
+        self._bed_z = gcmd.get_float('BED_Z', self.bed_z, above=0.)
 
         extruder = self.printer.lookup_object(self.extruder_name)
         heater = extruder.get_heater()
