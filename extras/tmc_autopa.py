@@ -62,12 +62,29 @@ class TMCAutoPACalibrate:
         self.force_stealthchop = config.getboolean('force_stealthchop', True)
         self.stepper_name = None
 
+        # 'air'  -- extrude in mid-air; needs no bed geometry, works anywhere.
+        # 'bed'  -- draw lines on the plate at layer height. Slower to set up,
+        #           but develops the melt-zone back pressure that pressure
+        #           advance actually models. Air mode measured no PA response;
+        #           the missing back pressure is the leading suspect.
+        self.mode = config.getchoice('mode', {'air': 'air', 'bed': 'bed'},
+                                     'air')
+        self.bed_x = config.getfloat('bed_x', 20.0)
+        self.bed_y = config.getfloat('bed_y', 20.0)
+        self.bed_z = config.getfloat('bed_z', 0.25, above=0.)
+        self.bed_segment_mm = config.getfloat('bed_segment_mm', 25.0, above=0.)
+        self.line_width = config.getfloat('line_width', 0.6, above=0.)
+        self.travel_z = config.getfloat('travel_z', 5.0, above=0.)
+        self.travel_speed = config.getfloat('travel_speed', 150.0, above=0.)
+        self.prime_mm = config.getfloat('prime_mm', 2.0, minval=0.)
+
         # Active values for a run; TRACE can override them per invocation so
         # the usable flow-rate window can be found without a Klipper restart.
         self._slow = self.slow_rate
         self._fast = self.fast_rate
         self._cycles = self.cycles
         self._segtime = self.segment_time
+        self._mode = self.mode
 
         self.mcu_tmc = None
         self.sg_reg = self.sg_field = None
@@ -262,10 +279,118 @@ class TMCAutoPACalibrate:
     # ------------------------------------------------------------------
     # Test move
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # On-bed pattern
+    # ------------------------------------------------------------------
+    def _e_per_mm(self):
+        # Extrusion per mm of travel for the configured line cross-section.
+        extruder = self.printer.lookup_object(self.extruder_name)
+        area = getattr(extruder, 'filament_area', None)
+        if not area:
+            area = 3.14159265 * (1.75 * 0.5) ** 2
+        return (self.line_width * self.bed_z) / area
+
+    def _check_bed_geometry(self, gcmd, e_per_mm):
+        toolhead = self.printer.lookup_object('toolhead')
+        eventtime = self.printer.get_reactor().monotonic()
+        st = toolhead.get_status(eventtime)
+
+        homed = st.get('homed_axes', '')
+        missing = [a for a in 'xyz' if a not in homed]
+        if missing:
+            raise gcmd.error(
+                "tmc_autopa: bed mode needs X, Y and Z homed (missing: %s). "
+                "Run G28 first." % (", ".join(missing).upper(),))
+
+        row_len = self._cycles * 2 * self.bed_segment_mm
+        x_end = self.bed_x + row_len
+        amin, amax = st.get('axis_minimum'), st.get('axis_maximum')
+        if amin is not None and amax is not None:
+            if not (amin[0] <= self.bed_x and x_end <= amax[0]):
+                raise gcmd.error(
+                    "tmc_autopa: line spans X %.1f..%.1f which is outside the "
+                    "machine limits %.1f..%.1f. Reduce bed_segment_mm or "
+                    "cycles, or move bed_x."
+                    % (self.bed_x, x_end, amin[0], amax[0]))
+            if not (amin[1] <= self.bed_y <= amax[1]):
+                raise gcmd.error("tmc_autopa: bed_y %.1f outside limits "
+                                 "%.1f..%.1f"
+                                 % (self.bed_y, amin[1], amax[1]))
+
+        # Travel speed is derived from the requested filament rate, so a high
+        # fast_rate on a thin line can demand an impossible head speed.
+        v_fast = self._fast / e_per_mm
+        max_v = st.get('max_velocity', 0.) or 0.
+        if max_v and v_fast > max_v:
+            raise gcmd.error(
+                "tmc_autopa: fast_rate %.1f mm/s of filament needs %.0f mm/s "
+                "of head travel on a %.2fx%.2f line, but max_velocity is "
+                "%.0f. Lower fast_rate, or widen line_width / bed_z."
+                % (self._fast, v_fast, self.line_width, self.bed_z, max_v))
+        return row_len, v_fast
+
+    def _run_pattern_bed(self, gcmd):
+        # Draws a single line, alternating flow rate along its length. Unlike
+        # air mode this develops real melt-zone back pressure, which is what
+        # pressure advance actually models.
+        toolhead = self.printer.lookup_object('toolhead')
+        gcode = self.printer.lookup_object('gcode')
+
+        e_per_mm = self._e_per_mm()
+        row_len, v_fast = self._check_bed_geometry(gcmd, e_per_mm)
+        gcmd.respond_info(
+            "tmc_autopa: bed mode -- line %.1fmm at X%.1f Y%.1f Z%.2f, "
+            "%.3f mm E/mm, travel %.0f..%.0f mm/s"
+            % (row_len, self.bed_x, self.bed_y, self.bed_z, e_per_mm,
+               self._slow / e_per_mm, v_fast))
+
+        gcode.run_script_from_command(
+            "G90\n"
+            "G1 Z%.3f F%.0f\n"
+            "G1 X%.3f Y%.3f F%.0f\n"
+            "G1 Z%.3f F600\n"
+            "M83"
+            % (self.travel_z, self.travel_speed * 60.,
+               self.bed_x, self.bed_y, self.travel_speed * 60.,
+               self.bed_z))
+        if self.prime_mm > 0.:
+            # Prime so the first measured segment isn't fighting a void.
+            gcode.run_script_from_command("G1 E%.4f F300" % (self.prime_mm,))
+            toolhead.wait_moves()
+
+        t_base = toolhead.get_last_move_time()
+        bounds, rates = [], []
+        x = self.bed_x
+        for _ in range(self._cycles):
+            for rate in (self._slow, self._fast):
+                x += self.bed_segment_mm
+                gcode.run_script_from_command(
+                    "G1 X%.3f E%.5f F%.1f"
+                    % (x, self.bed_segment_mm * e_per_mm,
+                       (rate / e_per_mm) * 60.))
+                toolhead.register_lookahead_callback(bounds.append)
+                rates.append(rate)
+        toolhead.wait_moves()
+
+        # Always lift, even if scoring later fails, so the nozzle isn't parked
+        # on the plate.
+        gcode.run_script_from_command("G1 Z%.3f F600" % (self.travel_z,))
+        toolhead.wait_moves()
+
+        edges, t_prev = [], t_base
+        for rate, t_end in zip(rates, bounds):
+            edges.append((rate, t_prev, t_end))
+            t_prev = t_end
+        return edges
+
+    # ------------------------------------------------------------------
+    # Air pattern
+    # ------------------------------------------------------------------
     def _run_pattern(self, gcmd):
-        # Extrudes in mid-air. Nozzle back pressure -- the thing pressure
-        # advance models -- exists regardless of bed proximity, so there is no
-        # need to print a pattern or know anything about bed geometry.
+        if self._mode == 'bed':
+            return self._run_pattern_bed(gcmd)
+        # Extrudes in mid-air. Needs no bed geometry, but develops far less
+        # back pressure than a nozzle at layer height -- see README.
         toolhead = self.printer.lookup_object('toolhead')
         gcode = self.printer.lookup_object('gcode')
         gcode.run_script_from_command("M83")
@@ -421,6 +546,9 @@ class TMCAutoPACalibrate:
         self._fast = gcmd.get_float('FAST', self.fast_rate, above=self._slow)
         self._cycles = gcmd.get_int('CYCLES', self.cycles, minval=1)
         self._segtime = gcmd.get_float('SEGTIME', self.segment_time, above=0.)
+        self._mode = gcmd.get('MODE', self.mode).strip().lower()
+        if self._mode not in ('air', 'bed'):
+            raise gcmd.error("tmc_autopa: MODE must be 'air' or 'bed'")
         extruder = self.printer.lookup_object(self.extruder_name)
         if not extruder.get_heater().can_extrude:
             raise gcmd.error("tmc_autopa: extruder too cold to trace")
@@ -452,8 +580,10 @@ class TMCAutoPACalibrate:
         t0_run = self._samples[0][0]
         try:
             with open(path, 'w') as f:
-                f.write("# tmc_autopa trace  pa=%.6f  extruder=%s  reg=%s\n"
-                        % (pa, self.extruder_name, self.sg_reg))
+                f.write("# tmc_autopa trace  pa=%.6f  extruder=%s  reg=%s "
+                        "mode=%s slow=%.2f fast=%.2f\n"
+                        % (pa, self.extruder_name, self.sg_reg, self._mode,
+                           self._slow, self._fast))
                 f.write("t_rel,sg,segment,rate,phase\n")
                 for (t, sg) in self._samples:
                     seg = rate = -1
@@ -493,6 +623,9 @@ class TMCAutoPACalibrate:
         self._fast = gcmd.get_float('FAST', self.fast_rate, above=self._slow)
         self._cycles = gcmd.get_int('CYCLES', self.cycles, minval=1)
         self._segtime = gcmd.get_float('SEGTIME', self.segment_time, above=0.)
+        self._mode = gcmd.get('MODE', self.mode).strip().lower()
+        if self._mode not in ('air', 'bed'):
+            raise gcmd.error("tmc_autopa: MODE must be 'air' or 'bed'")
 
         extruder = self.printer.lookup_object(self.extruder_name)
         heater = extruder.get_heater()

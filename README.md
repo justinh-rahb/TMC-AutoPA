@@ -3,10 +3,10 @@
 An attempt at automatic pressure-advance calibration for Klipper driven by **TMC
 StallGuard load feedback** instead of printed test patterns.
 
-> **This does not work.** Hardware testing showed StallGuard does not respond
-> measurably to pressure advance — see [Status](#-status-the-core-method-does-not-work)
-> for the data. The repository is kept as a documented negative result, and for
-> the surrounding tooling, which is sound.
+> **Status: the current implementation does not work**, and two likely causes
+> are still untested. Hardware testing found no PA response — see
+> [Status](#-status-current-implementation-does-not-work) for data and for what
+> remains unexplored before writing the approach off.
 
 Runs on **stock Klipper** — host-side Python only. No MCU firmware changes, no
 forked klippy, no patches.
@@ -121,6 +121,28 @@ All values are optional; the defaults below are the built-in ones.
 #   Seconds between StallGuard reads. The achievable rate is bounded by
 #   Klipper's host round-trip, so this is a floor, not a guarantee.
 
+#mode: air
+#   'air' extrudes in mid-air -- no bed geometry needed, works anywhere, but
+#   develops little back pressure. 'bed' draws a line on the plate at layer
+#   height, which is what pressure advance actually acts on. Air mode measured
+#   no PA response; bed mode is the untested alternative.
+
+# --- bed mode only ---
+#bed_x: 20.0
+#bed_y: 20.0
+#   Start of the test line. The line runs +X for cycles * 2 * bed_segment_mm.
+#bed_z: 0.25
+#   Layer height the line is drawn at.
+#bed_segment_mm: 25.0
+#   Length of each constant-flow-rate segment along the line.
+#line_width: 0.6
+#   Extrusion width. With bed_z this sets mm of filament per mm of travel,
+#   which in turn sets the head speed needed for a given flow rate.
+#travel_z: 5.0
+#travel_speed: 150.0
+#prime_mm: 2.0
+#   Filament primed before the first segment so it isn't fighting a void.
+
 #force_stealthchop: True
 #   Switch the driver into StealthChop for the run and restore afterwards.
 #   StallGuard4 is meaningless in SpreadCycle -- leave this on unless you
@@ -211,6 +233,27 @@ step 2.
 The result is **not** persisted by `SAVE_CONFIG`. Add it to `[extruder]`
 yourself.
 
+### Bed mode
+
+```
+TMC_AUTOPA_TRACE MODE=bed FILE=/tmp/trace.csv
+```
+
+Draws a single line at `bed_z`, alternating flow rate along its length, instead
+of extruding into air. Requires **X, Y and Z homed**, and refuses otherwise —
+it moves the nozzle to the plate.
+
+Head speed is derived, not configured: `travel = flow_rate / (line_width *
+bed_z / filament_area)`. A thin line plus a high `fast_rate` can demand an
+impossible head speed, so the geometry check refuses up front rather than
+clipping silently. Widen `line_width`, raise `bed_z`, or lower `fast_rate`.
+
+The line span is validated against machine limits before any motion, and Z is
+lifted at the end so the nozzle never parks on the plate.
+
+**Untested.** This exists because air mode measured no PA response and missing
+back pressure is the leading suspect. Use a build plate you don't mind marking.
+
 ### Toolchangers
 
 `G1 E...` drives whichever extruder is **active**, not the one named in config.
@@ -235,11 +278,20 @@ operation.
 | `TMC_AUTOPA_TRACE [PA=] [FILE=]` | Run one pattern, dump samples, report signal quality |
 | `TMC_AUTOPA_CALIBRATE [PA_MIN=] [PA_MAX=] [STEPS=] [APPLY=]` | Sweep and pick the best PA |
 
-## ⚠️ Status: the core method does not work
+## ⚠️ Status: current implementation does not work
 
-**Hardware testing showed the premise is wrong.** Pressure advance does not
-produce a measurable load transient in TMC StallGuard readings. This is
-published as a negative result — do not expect it to calibrate your printer.
+Hardware testing found **no measurable PA response**. Do not expect this to
+calibrate your printer today.
+
+That said, the honest scope of the result is narrower than "StallGuard can't
+measure pressure advance". What the data supports is:
+
+> *This implementation* — extruding **into air**, averaging over a **210 ms**
+> window, sampling at **170 Hz** — detects no PA response.
+
+Two confounds were introduced by design choices here, and neither has been
+tested. Both are plausible enough that the approach is **not** yet disproven.
+See [Untested confounds](#untested-confounds).
 
 ### What was measured
 
@@ -283,17 +335,35 @@ A small, monotonic, highly repeatable dependence of **average** load on PA
 Real, but **monotonic** — it has no minimum, so it cannot identify a correct
 PA. It only says "more PA means slightly more average load."
 
-### Why it fails
+### One explanation
 
 StallGuard4 is not an instantaneous load sensor. It derives a value across full
 steps with internal filtering, so it reports something close to *average*
-mechanical load. Pressure advance's signature is a brief, small extra motion at
-velocity transitions. StallGuard's averaging removes exactly the signal this
-method depends on.
+mechanical load — which would remove the brief, small signature PA leaves at a
+velocity transition.
 
-**Faster sampling probably will not fix this.** The limit appears to be
-StallGuard's internal averaging, not the host polling rate — 170 Hz already
-gave 35 samples per transient window, well above what the design needed.
+That is a hypothesis, not a demonstrated cause, and the confounds below are at
+least as likely.
+
+### Untested confounds
+
+**1. Extruding into air.** This implementation deliberately extrudes in
+mid-air — no bed, no geometry, works on any machine. But pressure advance is a
+*melt-zone pressure* phenomenon, and free-air extrusion develops far less back
+pressure than a nozzle held at layer height against a build plate. This may
+have removed the very physics being measured. It is the leading suspect.
+
+**2. An analysis window far wider than the feature.** A known-shipping
+implementation of this idea analyses a pulse spanning roughly **40–75 ms**.
+This implementation averaged over **210 ms** — about 4× wider — which would
+smear that feature away regardless of sampling rate.
+
+These two interact: narrowing the window to ~50 ms at 170 Hz leaves only ~8
+samples, so window width and sample rate cannot be fixed independently. An
+earlier version of this document claimed faster sampling "probably will not
+help". That claim was not supported — it rested on a `smooth_time` experiment
+that stretched the PA *input*, not the pressure-decay feature, which has its
+own time constant.
 
 ### What still works
 

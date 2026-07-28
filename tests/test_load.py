@@ -29,6 +29,23 @@ class CommandError(Exception):
     pass
 
 
+class FakeGcmd:
+    def error(self, msg):
+        return CommandError(msg)
+
+    def respond_info(self, msg):
+        pass
+
+    def get(self, name, default=None):
+        return default
+
+    def get_float(self, name, default=None, **kw):
+        return default
+
+    def get_int(self, name, default=None, **kw):
+        return default
+
+
 class StubGCode:
     def __init__(self):
         self.commands = {}
@@ -66,8 +83,17 @@ class StubDriver:
         self.mcu_tmc = mcu_tmc
 
 
+class StubToolhead:
+    def get_status(self, eventtime):
+        return {'homed_axes': '', 'axis_minimum': (0., 0., 0.),
+                'axis_maximum': (300., 300., 300.), 'max_velocity': 300.}
+
+
 class StubReactor:
     NOW = 0.
+
+    def monotonic(self):
+        return 0.
 
     def register_timer(self, cb, when):
         return object()
@@ -136,6 +162,14 @@ class StubConfig:
     def getint(self, opt, default=None, **kw):
         return self._num(opt, default, int, **kw)
 
+    def getchoice(self, opt, choices, default='__sentinel__'):
+        key = self._values.get(opt, default)
+        if key == '__sentinel__':
+            raise ConfigError("missing option %s" % (opt,))
+        if key not in choices:
+            raise ConfigError("%s=%s not in %s" % (opt, key, list(choices)))
+        return choices[key]
+
     def getboolean(self, opt, default=None):
         val = self._values.get(opt, default)
         if isinstance(val, str):
@@ -199,6 +233,8 @@ def main():
     printer = StubPrinter({
         'gcode': gcode,
         'mcu': StubMcu(),
+        'toolhead': StubToolhead(),
+        'extruder': object(),
         'tmc2209 extruder': StubDriver(mcu_tmc),
     })
 
@@ -255,6 +291,26 @@ def main():
         return 1
     print("[ok] transient/settle windows disjoint (%.2f + %.2f)"
           % (obj.transient_frac, obj.settle_frac))
+
+    if obj.mode not in ('air', 'bed'):
+        print("[FAIL] bad default mode %r" % (obj.mode,))
+        return 1
+    print("[ok] pattern mode: %s (bed line %.0fmm at X%.1f Y%.1f Z%.2f)"
+          % (obj.mode, obj.cycles * 2 * obj.bed_segment_mm,
+             obj.bed_x, obj.bed_y, obj.bed_z))
+
+    # bed mode must refuse when axes aren't homed -- it moves the nozzle to
+    # the plate, so this guard is load-bearing.
+    bed = tmc_autopa.load_config(StubConfig(printer, values={'mode': 'bed'}))
+    for cb in printer.events['klippy:connect']:
+        cb()
+    bed._mode = 'bed'
+    try:
+        bed._check_bed_geometry(FakeGcmd(), 0.03)
+        print("[FAIL] bed mode did not refuse with unhomed axes")
+        return 1
+    except CommandError as e:
+        print("[ok] bed mode refuses unhomed: %s" % (str(e)[:58],))
 
     print("\nRESULT: module loads cleanly against this tree")
     return 0
