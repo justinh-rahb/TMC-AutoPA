@@ -56,6 +56,12 @@ class TMCAutoPACalibrate:
                                            above=0., below=1.)
         self.temp = config.getfloat('temp', 0., minval=0.)
 
+        # StallGuard4 is only valid in StealthChop. Rather than failing when
+        # the driver is in SpreadCycle, switch it for the duration of the
+        # test and put it back afterwards.
+        self.force_stealthchop = config.getboolean('force_stealthchop', True)
+        self.stepper_name = None
+
         self.mcu_tmc = None
         self.sg_reg = self.sg_field = None
         self._samples = []
@@ -78,7 +84,10 @@ class TMCAutoPACalibrate:
     # Setup
     # ------------------------------------------------------------------
     def _connect(self):
-        driver = self._find_driver()
+        driver, driver_name = self._find_driver()
+        # SET_TMC_FIELD is muxed on the driver section's suffix, e.g.
+        # '[tmc2209 extruder1]' -> STEPPER=extruder1.
+        self.stepper_name = driver_name.split()[-1]
         self.mcu_tmc = driver.mcu_tmc
         fields = self.mcu_tmc.get_fields()
         for reg, field in SG_REGISTERS:
@@ -89,7 +98,30 @@ class TMCAutoPACalibrate:
             raise self.printer.config_error(
                 "tmc_autopa: driver for '%s' exposes no StallGuard result "
                 "register" % (self.extruder_name,))
-        self._mcu = self.mcu_tmc.get_mcu()
+        self._mcu = self._lookup_mcu()
+
+    def _lookup_mcu(self):
+        # Only needed to map host eventtime -> print_time. Upstream exposes
+        # MCU_TMC_uart.get_mcu(), but not every fork does, so fall back. The
+        # print_time domain is shared across MCUs, so the primary one is
+        # equivalent for correlating samples against move boundaries.
+        get_mcu = getattr(self.mcu_tmc, 'get_mcu', None)
+        if get_mcu is not None:
+            try:
+                mcu = get_mcu()
+                if mcu is not None:
+                    return mcu
+            except Exception:
+                logging.exception("tmc_autopa: mcu_tmc.get_mcu() failed")
+        for attr in ('mcu_uart', 'mcu_tmc_uart'):
+            inner = getattr(self.mcu_tmc, attr, None)
+            inner_get = getattr(inner, 'get_mcu', None)
+            if inner_get is not None:
+                try:
+                    return inner_get()
+                except Exception:
+                    pass
+        return self.printer.lookup_object('mcu')
 
     def _find_driver(self):
         if self.driver_name is not None:
@@ -97,30 +129,89 @@ class TMCAutoPACalibrate:
             if drv is None:
                 raise self.printer.config_error(
                     "tmc_autopa: no such driver '%s'" % (self.driver_name,))
-            return drv
+            return drv, self.driver_name
         for prefix in DRIVER_PREFIXES:
-            drv = self.printer.lookup_object(
-                '%s %s' % (prefix, self.extruder_name), None)
+            name = '%s %s' % (prefix, self.extruder_name)
+            drv = self.printer.lookup_object(name, None)
             if drv is not None:
-                return drv
+                return drv, name
         raise self.printer.config_error(
             "tmc_autopa: no StallGuard-capable TMC driver found for '%s'. "
             "Set 'driver:' explicitly." % (self.extruder_name,))
 
-    def _check_stealthchop(self, gcmd):
-        # StallGuard4 on the 2209 is only valid in StealthChop. In SpreadCycle
-        # SG_RESULT is meaningless and the sweep would score noise.
+    def _check_active_extruder(self, gcmd):
+        # On a toolchanger 'G1 E...' drives whichever extruder is currently
+        # active, not the one named in our config. Without this guard the
+        # module would happily measure -- and rewrite the pressure advance of
+        # -- a completely different toolhead. Refuse rather than auto-switch,
+        # since activating a tool is a physical operation.
+        toolhead = self.printer.lookup_object('toolhead')
+        target = self.printer.lookup_object(self.extruder_name, None)
+        if target is None:
+            raise gcmd.error("tmc_autopa: no extruder '%s'"
+                             % (self.extruder_name,))
+        active = toolhead.get_extruder()
+        if active is not target:
+            active_name = getattr(active, 'name', None) or '<unknown>'
+            raise gcmd.error(
+                "tmc_autopa: configured for '%s' but '%s' is currently "
+                "active. Select the target tool first (ACTIVATE_EXTRUDER "
+                "EXTRUDER=%s, or your tool-change macro), then re-run."
+                % (self.extruder_name, active_name, self.extruder_name))
+
+    def _set_tmc_field(self, field, value):
+        gcode = self.printer.lookup_object('gcode')
+        gcode.run_script_from_command(
+            "SET_TMC_FIELD STEPPER=%s FIELD=%s VALUE=%d"
+            % (self.stepper_name, field, value))
+
+    def _enter_stealthchop(self, gcmd):
+        # StallGuard4 is only valid in StealthChop; in SpreadCycle SG_RESULT
+        # is meaningless and a sweep would score pure noise. Returns the state
+        # to hand back to _restore_stealthchop(), or None if nothing changed.
         fields = self.mcu_tmc.get_fields()
         try:
-            gconf = self.mcu_tmc.get_register('GCONF')
-        except Exception:
-            return
-        if fields.get_field('en_spreadcycle', gconf):
+            spread = fields.get_field('en_spreadcycle',
+                                      self.mcu_tmc.get_register('GCONF'))
+            tpwmthrs = fields.get_field('tpwmthrs',
+                                        self.mcu_tmc.get_register('TPWMTHRS'))
+        except Exception as e:
             gcmd.respond_info(
-                "tmc_autopa: WARNING - driver is in SpreadCycle. StallGuard4 "
-                "is only valid in StealthChop; results will be meaningless. "
-                "Set stealthchop_threshold high enough to cover the test "
-                "flow rates.")
+                "tmc_autopa: could not read driver mode (%s) -- proceeding "
+                "without touching it. If results look like noise, check that "
+                "the driver is in StealthChop." % (e,))
+            return None
+        if not spread and tpwmthrs == 0:
+            return None                      # already always-StealthChop
+        if not self.force_stealthchop:
+            gcmd.respond_info(
+                "tmc_autopa: WARNING - driver is not in permanent StealthChop "
+                "(en_spreadcycle=%d tpwmthrs=%d) and force_stealthchop is "
+                "disabled. StallGuard4 results will be unreliable."
+                % (spread, tpwmthrs))
+            return None
+        saved = {'en_spreadcycle': spread, 'tpwmthrs': tpwmthrs}
+        gcmd.respond_info(
+            "tmc_autopa: forcing StealthChop for the test "
+            "(en_spreadcycle=%d tpwmthrs=%d will be restored)"
+            % (spread, tpwmthrs))
+        # tpwmthrs=0 disables the StealthChop->SpreadCycle velocity switch, so
+        # the driver stays in StealthChop across both test flow rates.
+        self._set_tmc_field('en_spreadcycle', 0)
+        self._set_tmc_field('tpwmthrs', 0)
+        return saved
+
+    def _restore_stealthchop(self, saved):
+        if not saved:
+            return
+        for field in ('tpwmthrs', 'en_spreadcycle'):
+            try:
+                self._set_tmc_field(field, saved[field])
+            except Exception:
+                logging.exception(
+                    "tmc_autopa: failed restoring %s=%s -- driver may be left "
+                    "in StealthChop; run INIT_TMC STEPPER=%s or restart "
+                    "Klipper", field, saved[field], self.stepper_name)
 
     # ------------------------------------------------------------------
     # Sampling
@@ -310,14 +401,14 @@ class TMCAutoPACalibrate:
         extruder = self.printer.lookup_object(self.extruder_name)
         if not extruder.get_heater().can_extrude:
             raise gcmd.error("tmc_autopa: extruder too cold to trace")
-        self._check_stealthchop(gcmd)
-
+        self._check_active_extruder(gcmd)
         gcode = self.printer.lookup_object('gcode')
         toolhead = self.printer.lookup_object('toolhead')
         stepper = extruder.extruder_stepper
         saved_pa = stepper.get_status(0.)['pressure_advance']
         pa = gcmd.get_float('PA', saved_pa, minval=0.)
 
+        saved_chop = self._enter_stealthchop(gcmd)
         gcode.run_script_from_command(
             "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
             % (self.extruder_name, pa))
@@ -330,6 +421,7 @@ class TMCAutoPACalibrate:
             gcode.run_script_from_command(
                 "SET_PRESSURE_ADVANCE EXTRUDER=%s ADVANCE=%.6f"
                 % (self.extruder_name, saved_pa))
+            self._restore_stealthchop(saved_chop)
 
         if not self._samples:
             raise gcmd.error("tmc_autopa: captured no samples")
@@ -379,12 +471,12 @@ class TMCAutoPACalibrate:
         heater = extruder.get_heater()
         if not heater.can_extrude:
             raise gcmd.error("tmc_autopa: extruder too cold to calibrate")
-        self._check_stealthchop(gcmd)
-
+        self._check_active_extruder(gcmd)
         gcode = self.printer.lookup_object('gcode')
         toolhead = self.printer.lookup_object('toolhead')
         stepper = extruder.extruder_stepper
 
+        saved_chop = self._enter_stealthchop(gcmd)
         saved_pa = stepper.get_status(0.)['pressure_advance']
         candidates = [pa_min + (pa_max - pa_min) * i / float(steps - 1)
                       for i in range(steps)]
@@ -417,6 +509,7 @@ class TMCAutoPACalibrate:
                                      len(self._samples)))
         finally:
             toolhead.wait_moves()
+            self._restore_stealthchop(saved_chop)
 
         if not results:
             gcode.run_script_from_command(

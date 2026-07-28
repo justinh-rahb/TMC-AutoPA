@@ -51,10 +51,25 @@ A few details that matter:
 
 - **TMC2209 or TMC2240** driving the extruder, wired for **UART** — you need a
   real `[tmc2209 extruder]` section with `uart_pin` set.
-- The driver must be in **StealthChop** across the test flow rates. StallGuard4
-  is StealthChop-only on the TMC2209; in SpreadCycle the register reads
-  meaningless values. The module warns if it detects SpreadCycle.
 - Extruder loaded, and hot enough to extrude.
+
+### About StealthChop
+
+StallGuard4 is **only valid in StealthChop** — in SpreadCycle the register
+returns meaningless values, and a sweep over them would produce a confident
+wrong answer rather than an obvious failure.
+
+In practice most printers run their extruder in SpreadCycle. On the first real
+machine this was installed on, `GCONF` read `en_spreadcycle=1` — so assume this
+applies to you unless you've explicitly configured otherwise.
+
+The module therefore **switches the driver into StealthChop for the duration of
+a run and restores the previous state afterwards**, in a `finally` so an abort
+or error still puts it back. Set `force_stealthchop: False` to disable that, in
+which case it only warns.
+
+If a restore ever fails, `INIT_TMC STEPPER=<name>` re-applies your config, and a
+Klipper restart definitely does.
 
 ## Install
 
@@ -94,6 +109,11 @@ All values are optional; the defaults below are the built-in ones.
 #sample_period: 0.004
 #   Seconds between StallGuard reads. The achievable rate is bounded by
 #   Klipper's host round-trip, so this is a floor, not a guarantee.
+
+#force_stealthchop: True
+#   Switch the driver into StealthChop for the run and restore afterwards.
+#   StallGuard4 is meaningless in SpreadCycle -- leave this on unless you
+#   have already configured permanent StealthChop.
 
 #transient_frac: 0.35
 #settle_frac: 0.35
@@ -179,6 +199,22 @@ step 2.
 The result is **not** persisted by `SAVE_CONFIG`. Add it to `[extruder]`
 yourself.
 
+### Toolchangers
+
+`G1 E...` drives whichever extruder is **active**, not the one named in config.
+The module refuses to run when its configured extruder isn't the active one,
+rather than silently measuring and rewriting the pressure advance of a
+different toolhead:
+
+```
+tmc_autopa: configured for 'extruder1' but 'extruder' is currently active.
+Select the target tool first (ACTIVATE_EXTRUDER EXTRUDER=extruder1, or your
+tool-change macro), then re-run.
+```
+
+It refuses rather than switching tools itself, since that's a physical
+operation.
+
 ## Commands
 
 | Command | Purpose |
@@ -189,18 +225,44 @@ yourself.
 
 ## Status
 
-**Not yet validated on hardware.** The scoring math is covered by unit tests
-against synthetic traces, but the end-to-end path has not been exercised on a
-real printer. Treat results as provisional and cross-check against a manual PA
-tower before trusting them.
+**The calibration result is not yet validated on hardware.** Be precise about
+what has and hasn't been exercised:
+
+| | |
+|---|---|
+| ✅ Loads on real hardware | Installed on a live Klipper machine, module registers, commands available |
+| ✅ StallGuard read path | `TMC_AUTOPA_QUERY` returns real `SG_RESULT` over TMC UART |
+| ✅ Safety guards | Cold-extruder and wrong-tool checks refuse before touching driver state or commanding motion |
+| ✅ Driver state left clean | Registers verified byte-for-byte unchanged after an aborted run |
+| ✅ Scoring math | Unit tested against synthetic traces |
+| ❌ **End-to-end calibration** | **No trace captured under real extrusion yet. The PA number this produces is unproven.** |
+
+So: the plumbing works and won't damage anything. Whether the *number* is any
+good is still open. Cross-check against a manual PA tower before trusting it.
 
 ```bash
-python3 tests/test_scoring.py
+python3 tests/test_scoring.py            # scoring math
+python3 tests/test_load.py <klipper-dir> # loads against a given Klipper tree
 ```
 
-Covers: correct PA reads flat; over/under produce the right signs; deviation
-magnitude is monotonic in PA error; interpolation recovers a known optimum
-within 0.002 (0.006 with noise) and beats nearest-sample selection.
+`test_scoring.py` covers: correct PA reads flat; over/under produce the right
+signs; deviation magnitude is monotonic in PA error; interpolation recovers a
+known optimum within 0.002 (0.006 with noise) and beats nearest-sample
+selection.
+
+`test_load.py` introspects the *real* `MCU_TMC_uart` of whatever tree you point
+it at, rather than trusting the test's own stubs — which is how the
+`get_mcu()` incompatibility below was found.
+
+### Fork compatibility
+
+Klipper forks sometimes drop methods that upstream has. `MCU_TMC_uart.get_mcu()`
+is one such case — present upstream, absent in at least one vendor fork. The
+module falls back (`get_mcu` → `mcu_uart.get_mcu` → primary MCU; the
+`print_time` domain is shared, so it's equivalent for sample correlation).
+
+If you run a fork, `python3 tests/test_load.py /path/to/your/klipper` will
+report its method surface before you install anything.
 
 ## Limitations
 
