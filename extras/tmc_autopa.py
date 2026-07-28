@@ -62,6 +62,13 @@ class TMCAutoPACalibrate:
         self.force_stealthchop = config.getboolean('force_stealthchop', True)
         self.stepper_name = None
 
+        # Active values for a run; TRACE can override them per invocation so
+        # the usable flow-rate window can be found without a Klipper restart.
+        self._slow = self.slow_rate
+        self._fast = self.fast_rate
+        self._cycles = self.cycles
+        self._segtime = self.segment_time
+
         self.mcu_tmc = None
         self.sg_reg = self.sg_field = None
         self._samples = []
@@ -165,16 +172,27 @@ class TMCAutoPACalibrate:
             "SET_TMC_FIELD STEPPER=%s FIELD=%s VALUE=%d"
             % (self.stepper_name, field, value))
 
+    def _read_reg(self, reg):
+        # TPWMTHRS and friends are WRITE-ONLY on the TMC2209 -- a UART read
+        # returns 0, not the value in the chip. Saving that and "restoring" it
+        # would silently clobber the driver's configured threshold. Klipper
+        # caches every register it writes, so prefer the cache and only fall
+        # back to a real read for registers it has never written.
+        fields = self.mcu_tmc.get_fields()
+        cached = getattr(fields, 'registers', {}).get(reg)
+        if cached is not None:
+            return cached
+        return self.mcu_tmc.get_register(reg)
+
     def _enter_stealthchop(self, gcmd):
         # StallGuard4 is only valid in StealthChop; in SpreadCycle SG_RESULT
         # is meaningless and a sweep would score pure noise. Returns the state
         # to hand back to _restore_stealthchop(), or None if nothing changed.
         fields = self.mcu_tmc.get_fields()
         try:
-            spread = fields.get_field('en_spreadcycle',
-                                      self.mcu_tmc.get_register('GCONF'))
+            spread = fields.get_field('en_spreadcycle', self._read_reg('GCONF'))
             tpwmthrs = fields.get_field('tpwmthrs',
-                                        self.mcu_tmc.get_register('TPWMTHRS'))
+                                        self._read_reg('TPWMTHRS'))
         except Exception as e:
             gcmd.respond_info(
                 "tmc_autopa: could not read driver mode (%s) -- proceeding "
@@ -260,11 +278,12 @@ class TMCAutoPACalibrate:
         # without perturbing the motion.
         t_base = toolhead.get_last_move_time()
         bounds, rates = [], []
-        for _ in range(self.cycles):
-            for rate in (self.slow_rate, self.fast_rate):
+        slow, fast = self._slow, self._fast
+        for _ in range(self._cycles):
+            for rate in (slow, fast):
                 gcode.run_script_from_command(
                     "G1 E%.5f F%.1f"
-                    % (rate * self.segment_time, rate * 60.))
+                    % (rate * self._segtime, rate * 60.))
                 toolhead.register_lookahead_callback(bounds.append)
                 rates.append(rate)
         toolhead.wait_moves()
@@ -398,6 +417,10 @@ class TMCAutoPACalibrate:
 
     def cmd_TMC_AUTOPA_TRACE(self, gcmd):
         path = gcmd.get('FILE', '/tmp/tmc_autopa_trace.csv')
+        self._slow = gcmd.get_float('SLOW', self.slow_rate, above=0.)
+        self._fast = gcmd.get_float('FAST', self.fast_rate, above=self._slow)
+        self._cycles = gcmd.get_int('CYCLES', self.cycles, minval=1)
+        self._segtime = gcmd.get_float('SEGTIME', self.segment_time, above=0.)
         extruder = self.printer.lookup_object(self.extruder_name)
         if not extruder.get_heater().can_extrude:
             raise gcmd.error("tmc_autopa: extruder too cold to trace")
@@ -466,6 +489,10 @@ class TMCAutoPACalibrate:
         pa_max = gcmd.get_float('PA_MAX', self.pa_max, above=pa_min)
         steps = gcmd.get_int('STEPS', self.pa_steps, minval=3)
         apply_result = gcmd.get_int('APPLY', 1) != 0
+        self._slow = gcmd.get_float('SLOW', self.slow_rate, above=0.)
+        self._fast = gcmd.get_float('FAST', self.fast_rate, above=self._slow)
+        self._cycles = gcmd.get_int('CYCLES', self.cycles, minval=1)
+        self._segtime = gcmd.get_float('SEGTIME', self.segment_time, above=0.)
 
         extruder = self.printer.lookup_object(self.extruder_name)
         heater = extruder.get_heater()

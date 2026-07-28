@@ -1,7 +1,12 @@
 # TMC-AutoPA
 
-Automatic pressure-advance calibration for Klipper, driven by **TMC StallGuard
-load feedback** instead of by printing test patterns and judging them by eye.
+An attempt at automatic pressure-advance calibration for Klipper driven by **TMC
+StallGuard load feedback** instead of printed test patterns.
+
+> **This does not work.** Hardware testing showed StallGuard does not respond
+> measurably to pressure advance — see [Status](#-status-the-core-method-does-not-work)
+> for the data. The repository is kept as a documented negative result, and for
+> the surrounding tooling, which is sound.
 
 Runs on **stock Klipper** — host-side Python only. No MCU firmware changes, no
 forked klippy, no patches.
@@ -12,13 +17,19 @@ Pressure advance is normally tuned by printing a tower or a line pattern and
 picking the nicest-looking band. That is slow, subjective, wastes filament, and
 has to be redone per material.
 
-But the thing PA models — the lag between commanded extrusion and actual
-melt-zone pressure — is a *mechanical* effect, and it shows up directly as load
-on the extruder motor. Any TMC2209 or TMC2240 in UART mode already reports that
-load, for free, in its StallGuard register. So we can measure PA instead of
-looking at it.
+The thing PA models — the lag between commanded extrusion and actual melt-zone
+pressure — is a *mechanical* effect, so the idea was that it should show up as
+load on the extruder motor, which any TMC2209/2240 in UART mode already reports
+for free in its StallGuard register.
 
-## How it works
+That idea turned out to be wrong in practice: StallGuard4 averages across full
+steps, and PA's signature is too brief and too small to survive that averaging.
+
+## How it was supposed to work
+
+> The hypothesis below is what the module implements. **Hardware testing did not
+> support it** — see [Status](#-status-the-core-method-does-not-work). It is kept
+> here so the negative result is legible.
 
 Step the extruder between two very different flow rates and watch the load
 across the transition:
@@ -143,7 +154,8 @@ TMC_AUTOPA_TRACE PA=0.04 FILE=/tmp/trace.csv
 ```
 
 Runs one test pattern, writes every raw sample to CSV, and prints a signal
-quality report:
+quality report (example below is illustrative — real hardware did not reach
+SNR 3):
 
 ```
 tmc_autopa: wrote 900 samples to /tmp/trace.csv
@@ -223,10 +235,77 @@ operation.
 | `TMC_AUTOPA_TRACE [PA=] [FILE=]` | Run one pattern, dump samples, report signal quality |
 | `TMC_AUTOPA_CALIBRATE [PA_MIN=] [PA_MAX=] [STEPS=] [APPLY=]` | Sweep and pick the best PA |
 
-## Status
+## ⚠️ Status: the core method does not work
 
-**The calibration result is not yet validated on hardware.** Be precise about
-what has and hasn't been exercised:
+**Hardware testing showed the premise is wrong.** Pressure advance does not
+produce a measurable load transient in TMC StallGuard readings. This is
+published as a negative result — do not expect it to calibrate your printer.
+
+### What was measured
+
+TMC2209 on a real extruder, ~170 Hz sampling, StealthChop forced, 3 cycles per
+run. Signed transient deviation across a 5× range of pressure advance values
+(the extruder's true PA was independently expected to be ≈0.025):
+
+| PA | transient deviation (fast segments) |
+|---|---|
+| 0.00 | +0.0020 |
+| 0.03 | +0.0034 |
+| 0.06 | +0.0060 |
+| 0.10 | +0.0022 |
+
+Non-monotonic, all under 0.6%, indistinguishable from noise. Stretching
+`pressure_advance_smooth_time` from 0.01 to 0.200 — spreading the PA event
+across ~34 samples instead of ~2 — changed nothing (`-0.0108` at PA 0.0 vs
+`-0.0089` at PA 0.10).
+
+Varying the flow rates didn't help either; signal and noise scale together:
+
+| slow → fast | noise sd | transient amplitude | SNR |
+|---|---|---|---|
+| 1 → 10 | 5.25 | 5.18 | 1.0 |
+| 4 → 12 | 7.31 | 2.48 | 0.3 |
+| 8 → 16 | 12.24 | 10.30 | 0.8 |
+| 2 → 16 | 7.36 | 5.03 | 0.7 |
+
+### What *does* exist
+
+A small, monotonic, highly repeatable dependence of **average** load on PA
+(±1 count between segments):
+
+| PA | mean settled SG_RESULT |
+|---|---|
+| 0.00 | 190.5 |
+| 0.03 | 188.6 |
+| 0.06 | 187.3 |
+| 0.10 | 186.6 |
+
+Real, but **monotonic** — it has no minimum, so it cannot identify a correct
+PA. It only says "more PA means slightly more average load."
+
+### Why it fails
+
+StallGuard4 is not an instantaneous load sensor. It derives a value across full
+steps with internal filtering, so it reports something close to *average*
+mechanical load. Pressure advance's signature is a brief, small extra motion at
+velocity transitions. StallGuard's averaging removes exactly the signal this
+method depends on.
+
+**Faster sampling probably will not fix this.** The limit appears to be
+StallGuard's internal averaging, not the host polling rate — 170 Hz already
+gave 35 samples per transient window, well above what the design needed.
+
+### What still works
+
+The infrastructure is sound and may be useful for other purposes: bulk
+StallGuard capture, trace tooling, StealthChop save/restore, toolchanger-safe
+extruder targeting, and fork-compatibility testing. The *measurement* is what
+failed, not the plumbing.
+
+<details>
+<summary>Original status table (plumbing verification)</summary>
+
+Be precise about what has and hasn't been exercised:
 
 | | |
 |---|---|
@@ -253,6 +332,8 @@ selection.
 `test_load.py` introspects the *real* `MCU_TMC_uart` of whatever tree you point
 it at, rather than trusting the test's own stubs — which is how the
 `get_mcu()` incompatibility below was found.
+
+</details>
 
 ### Fork compatibility
 

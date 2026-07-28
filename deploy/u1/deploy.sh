@@ -130,6 +130,12 @@ cp_ "$REPO/extras/tmc_autopa.py" "$HOST:$EXTRAS/tmc_autopa.py" || exit 1
 echo "installing config -> $CFGDIR/tmc-autopa.cfg"
 cp_ "$REPO/deploy/u1/tmc-autopa.cfg" "$HOST:$CFGDIR/tmc-autopa.cfg" || exit 1
 
+# Klipper's bytecode cache is stubborn: a newer .py mtime is NOT reliably
+# enough to trigger recompilation here, so a redeploy can silently keep
+# running the previous version. Always purge it.
+echo "purging bytecode cache"
+sh_ "rm -f '$EXTRAS/__pycache__/tmc_autopa'*.pyc" || true
+
 # --- restart ----------------------------------------------------------------
 INIT=$(sh_ "ls -1 /etc/init.d/ 2>/dev/null | grep -i -E 'klip' | head -1")
 if [ -z "$INIT" ]; then
